@@ -369,5 +369,27 @@ def test_deep_select_spec_matches_wrapper_architectures():
     )
 
 
+def test_magi2_cuda_specs_match_wrapper_capabilities():
+    """The diffusion group cannot import torch at registration time, so pin its
+    MAGI-2 JIT capabilities to ``magi2_cuda.SUPPORTED_MAGI2_CUDA_CAPABILITIES``."""
+    from sglang.kernels.ops.diffusion.common import magi2_cuda
+
+    expected = frozenset(
+        Cap.cuda(min_sm=sm, max_sm=sm)
+        for sm in magi2_cuda.SUPPORTED_MAGI2_CUDA_CAPABILITIES
+    )
+    for op in (
+        "diffusion.magi2_swiglu7",
+        "diffusion.magi2_residual_rmsnorm",
+        "diffusion.magi2_qk_norm_rope",
+        "diffusion.magi2_modality_rmsnorm",
+        "diffusion.magi2_mhc_mix_input_rmsnorm",
+        "diffusion.magi2_preview_qk_norm_rope",
+        "diffusion.magi2_preview_qkv_norm_rope_pack",
+    ):
+        spec = K.registry.get_backend(op, KernelBackend.JIT)
+        assert spec.capabilities == expected, op
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

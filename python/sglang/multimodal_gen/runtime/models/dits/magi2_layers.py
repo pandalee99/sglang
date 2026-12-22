@@ -9,6 +9,7 @@ import torch
 from torch import nn
 from torch.utils.weak import WeakTensorKeyDictionary
 
+from sglang.kernels.ops.diffusion import try_magi2_modality_rmsnorm
 from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     SpShard,
     build_shard_plan,
@@ -181,6 +182,38 @@ def pad_local_rows(plan: SpShard, *tensors: torch.Tensor) -> list[torch.Tensor]:
 
 
 _LOCAL_ROWS = WeakTensorKeyDictionary()
+_LOCAL_MODALITY_IDS = WeakTensorKeyDictionary()
+
+
+def local_modality_ids(
+    modality_ids: torch.Tensor,
+    plan: SpShard,
+    row_range: tuple[int, int] | None,
+) -> torch.Tensor:
+    """This rank's padded modality tags, memoized on ``modality_ids`` so
+    ``modality_runs`` hits its cache across denoising steps instead of syncing
+    with the host on every forward."""
+    lo, hi = row_range or (0, modality_ids.shape[0])
+    if (
+        lo == 0
+        and hi == modality_ids.shape[0]
+        and not plan.local_pad
+        and modality_ids.is_contiguous()
+    ):
+        return modality_ids
+    key = (lo, hi, plan.local_pad, _version_counter(modality_ids))
+    cached = _LOCAL_MODALITY_IDS.get(modality_ids)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    if plan.local_pad:
+        (local,) = pad_local_rows(plan, modality_ids[lo:hi])
+    else:
+        # Clone, not a view: a slice's _base holds a strong reference to the
+        # WeakTensorKeyDictionary key and prevents eviction. Cloning also
+        # guarantees uniform contiguity across padded and unpadded ranks.
+        local = modality_ids[lo:hi].clone(memory_format=torch.contiguous_format)
+    _LOCAL_MODALITY_IDS[modality_ids] = (key, local)
+    return local
 
 
 def local_rows(
@@ -278,6 +311,15 @@ class Magi2ModalityRMSNorm(nn.Module):
         out_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         dtype = out_dtype or x.dtype
+        if self.width == 3072 and dtype == x.dtype and x.ndim == 2:
+            fused = try_magi2_modality_rmsnorm(
+                x,
+                self.weight,
+                modality_ids if self.num_modality > 1 else None,
+                self.eps,
+            )
+            if fused is not None:
+                return fused
         x = x.float()
         x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
         if self.num_modality == 1:

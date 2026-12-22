@@ -6,10 +6,11 @@ its epilogue, down GEMM, then a weighted fp32 combine. The GEMMs are persistent
 with the tile and K loops flattened: K is only head_dim (256), so a tile has two
 K steps and a one-tile-per-CTA grid cannot overlap loads with math.
 
-Coverage: bf16 tokens and weights, head_dim a multiple of 64 and at most 256,
-2 * intermediate a multiple of 256. The up GEMM runs as a Gluon ping-pong kernel
-on sm90 and as a warp-specialized Triton kernel on sm100; other architectures
-are not supported (``magi2_moe_ranked_supported``). Operands are bf16 with fp32
+Coverage: bf16 tokens and weights, head_dim a power of two in [64, 256],
+2 * intermediate a positive multiple of 256. The up GEMM runs as a Gluon
+ping-pong kernel on sm90, a warp-specialized Triton kernel on sm100, and a
+persistent flattened Triton kernel on sm120; other architectures are not
+supported (``magi2_moe_ranked_supported``). Operands are bf16 with fp32
 accumulation and swiglu7 on the fp32 accumulator; the sigmoid in swiglu7 is
 evaluated as ``0.5 * tanh.approx(z / 2) + 0.5`` (one MUFU op), whose ~2^-11
 error sits below the bf16 rounding of the intermediate activation.
@@ -37,7 +38,9 @@ def _combine_kernel(
 
 
 def _alloc(size, alignment, stream):
-    return torch.empty(size, device="cuda", dtype=torch.int8)
+    return torch.empty(
+        size, device=torch.device("cuda", torch.cuda.current_device()), dtype=torch.int8
+    )
 
 
 _NUM_SMS = None
@@ -93,9 +96,72 @@ def _down_bf16_kernel(
             acc = tl.zeros([BM, BN], dtype=tl.float32)
 
 
-# Blackwell: the same two GEMMs as warp-specialized persistent loops, so a tile's
-# epilogue overlaps the next tile's loads and MMAs. The down GEMM keeps the K
-# steps and order of the kernel above, so it gives the same bits.
+@triton.jit
+def _up_swiglu_bf16_kernel(
+    a_ptr,
+    w_ptr,
+    blk_e_ptr,
+    npp_ptr,
+    h_ptr,
+    m_max,
+    num_w_rows,
+    alpha,
+    limit,
+    NUM_SMS: tl.constexpr,
+    K: tl.constexpr,
+    N2: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    start = tl.program_id(0)
+    NT: tl.constexpr = N2 // BN
+    KT: tl.constexpr = K // BK
+    tiles = (tl.load(npp_ptr) // BM) * NT
+    ad = tl.make_tensor_descriptor(
+        a_ptr, shape=[m_max, K], strides=[K, 1], block_shape=[BM, BK]
+    )
+    wd = tl.make_tensor_descriptor(
+        w_ptr, shape=[num_w_rows, K], strides=[K, 1], block_shape=[BN, BK]
+    )
+    hd = tl.make_tensor_descriptor(
+        h_ptr, shape=[m_max, N2 // 2], strides=[N2 // 2, 1], block_shape=[BM, BN // 2]
+    )
+    acc = tl.zeros([BM, BN], dtype=tl.float32)
+    ki = -1
+    tile = start - NUM_SMS
+    pm = 0
+    pn = 0
+    e = 0
+    for _ in tl.range(0, tl.cdiv(tiles - start, NUM_SMS) * KT, flatten=True):
+        ki = tl.where(ki == KT - 1, 0, ki + 1)
+        if ki == 0:
+            tile += NUM_SMS
+            pm = tile // NT
+            pn = tile % NT
+            e = tl.maximum(tl.load(blk_e_ptr + pm), 0)
+        x = ad.load([pm * BM, ki * BK])
+        y = wd.load([e * N2 + pn * BN, ki * BK])
+        acc = tl.dot(x, y.T, acc)
+        if ki == KT - 1:
+            g, u = tl.split(tl.reshape(acc, (BM, BN // 2, 2)))
+            g = tl.minimum(g, limit)
+            u = tl.minimum(tl.maximum(u, -limit), limit)
+            half = 0.5 * g
+            th = tl.inline_asm_elementwise(
+                "tanh.approx.f32 $0, $1;",
+                "=r,r",
+                [alpha * half],
+                dtype=tl.float32,
+                is_pure=True,
+                pack=1,
+            )
+            hv = (half * th + half) * (u + 1.0)
+            hd.store([pm * BM, pn * (BN // 2)], hv.to(h_ptr.dtype.element_ty))
+            acc = tl.zeros([BM, BN], dtype=tl.float32)
+
+
+# sm120: the same two GEMMs as warp-specialized persistent loops, so a tile's
 # epilogue overlaps the next tile's loads and MMAs. Same K steps and order as the
 # kernels above, so the same bits.
 @triton.jit
@@ -557,53 +623,28 @@ def magi2_moe_ranked_supported(
     device: torch.device, head_dim: int, intermediate_size: int
 ) -> bool:
     """Whether ``magi2_moe_bf16_ranked`` has an up GEMM for this device and shape:
-    the Gluon kernel on sm90 or the warp-specialized kernel on sm100."""
+    Gluon on sm90, warp-specialized Triton on sm100, or persistent Triton on sm120."""
     if (
         device.type != "cuda"
         or torch.version.cuda is None
-        or head_dim % 64
+        or head_dim < 64
         or head_dim > 256
+        or head_dim & (head_dim - 1)
+        or intermediate_size <= 0
         or (2 * intermediate_size) % 256
     ):
         return False
     major = torch.cuda.get_device_capability(device)[0]
-    return (major == 9 and _HAS_GLUON) or major == 10
+    return (major == 9 and _HAS_GLUON) or major in (10, 12)
 
 
-def _grouped_experts(
-    a,
-    blk_e,
-    npp,
-    pos,
-    topk_weights,
-    w13,
-    w2,
-    n,
-    out_dtype,
-    alpha,
-    limit,
-    bm,
-    dn_bn,
-    dn_bk,
-    dn_cfg,
-):
+def _launch_up_gemm(a, w13, blk_e, npp, h, alpha, limit, bm, major, dn_cfg):
     m_max, d = a.shape
-    top_k = topk_weights.shape[1]
-    n2, inter = w13.shape[1], w13.shape[1] // 2
-    # The tile loops floor-divide with no masking: a remainder would leave h or y
-    # partly unwritten.
-    if n2 % 256 or d % 64 or inter % dn_bk or d % min(dn_bn, d):
-        raise ValueError(
-            f"MAGI-2 grouped GEMMs need 2*inter ({n2}) % 256, head_dim ({d}) % 64, "
-            f"inter ({inter}) % {dn_bk} and head_dim % {min(dn_bn, d)} to be 0"
-        )
-    dev = a.device
-    h = torch.empty((m_max, inter), dtype=torch.bfloat16, device=dev)
-    major = torch.cuda.get_device_capability(dev)[0]
+    n2 = w13.shape[1]
     if major == 9 and _gluon_up_ok(a, w13, bm):
-        _gluon_up(a, w13.contiguous(), blk_e, npp, h, alpha, limit, bm)
-        down, down_cfg = _down_bf16_kernel, dn_cfg
-    elif major == 10:
+        _gluon_up(a, w13, blk_e, npp, h, alpha, limit, bm)
+        return _down_bf16_kernel, dn_cfg
+    if major == 10:
         # Tuned on B200 at the preview's shapes (4 warps; 4 and 3 stages).
         _up_swiglu_bf16_ws_kernel[(_NUM_SMS,)](
             a,
@@ -625,35 +666,33 @@ def _grouped_experts(
             num_warps=4,
             num_stages=4,
         )
-        down, down_cfg = _down_bf16_ws_kernel, (4, 3)
-    else:
-        raise ValueError(
-            "magi2_moe_bf16_ranked runs on sm90 with Gluon or on sm100; "
-            "check magi2_moe_ranked_supported first"
+        return _down_bf16_ws_kernel, (4, 3)
+    if major == 12:
+        # Tuned for SM120's 99 KB shared memory at magi-2-preview shapes.
+        _up_swiglu_bf16_kernel[(_NUM_SMS,)](
+            a,
+            w13,
+            blk_e,
+            npp,
+            h,
+            m_max,
+            w13.shape[0] * n2,
+            alpha,
+            limit,
+            NUM_SMS=_NUM_SMS,
+            K=d,
+            N2=n2,
+            BM=bm,
+            BN=256,
+            BK=32,
+            num_warps=8,
+            num_stages=3,
         )
-    y = torch.empty((m_max, d), dtype=torch.bfloat16, device=dev)
-    down[(_NUM_SMS,)](
-        h,
-        w2,
-        blk_e,
-        npp,
-        y,
-        m_max,
-        w2.shape[0] * d,
-        NUM_SMS=_NUM_SMS,
-        K=inter,
-        N=d,
-        BM=bm,
-        BN=min(dn_bn, d),
-        BK=dn_bk,
-        num_warps=down_cfg[0],
-        num_stages=down_cfg[1],
+        return _down_bf16_kernel, (4, 3)
+    raise ValueError(
+        "magi2_moe_bf16_ranked runs on sm90 with Gluon, sm100, or sm120; "
+        "check magi2_moe_ranked_supported first"
     )
-    out = torch.empty((n, d), dtype=out_dtype, device=dev)
-    _combine_kernel[(n,)](
-        y, pos, topk_weights.float().contiguous(), out, D=d, TOP_K=top_k
-    )
-    return out
 
 
 def magi2_moe_bf16_ranked(
@@ -678,24 +717,66 @@ def magi2_moe_bf16_ranked(
     int32, ``counts`` [E] int32, ``w13`` [E, 2I, D] with gate and up rows
     interleaved, ``w2`` [E, D, I]. Padding rows of the GEMM operands stay
     uninitialized; nothing reads their results."""
-    a, blk_e, npp, pos = _ranked_permute(tokens, topk_ids, ranks, counts, bm)
-    return _grouped_experts(
-        a,
-        blk_e,
-        npp,
-        pos,
-        topk_weights,
-        w13,
-        w2,
-        tokens.shape[0],
-        tokens.dtype,
-        alpha,
-        limit,
-        bm,
-        dn_bn,
-        dn_bk,
-        dn_cfg,
-    )
+    n, d = tokens.shape
+    top_k = topk_weights.shape[1]
+    n2, inter = w13.shape[1], w13.shape[1] // 2
+    dev = tokens.device
+    major = torch.cuda.get_device_capability(dev)[0]
+    # SM120 shared memory (99 KB) caps the down tile at BN=128.
+    eff_dn_bn = min(dn_bn, 128, d) if major == 12 else min(dn_bn, d)
+    # The tile loops floor-divide with no masking: a remainder would leave h or y
+    # partly unwritten.
+    if (
+        inter <= 0
+        or n2 % 256
+        or d < 64
+        or d > 256
+        or d & (d - 1)
+        or inter % dn_bk
+        or d % eff_dn_bn
+    ):
+        raise ValueError(
+            f"MAGI-2 grouped GEMMs need 2*inter ({n2}) a positive multiple of 256, "
+            f"head_dim ({d}) a power of two in [64, 256], inter ({inter}) % {dn_bk} == 0 "
+            f"and head_dim % {eff_dn_bn} == 0"
+        )
+    if n == 0:
+        return tokens.new_empty((0, d))
+    with torch.cuda.device(dev):
+        a, blk_e, npp, pos = _ranked_permute(tokens, topk_ids, ranks, counts, bm)
+        m_max = a.shape[0]
+        w13 = w13.contiguous()
+        w2 = w2.contiguous()
+        h = torch.empty((m_max, inter), dtype=torch.bfloat16, device=dev)
+        down, down_cfg = _launch_up_gemm(
+            a, w13, blk_e, npp, h, alpha, limit, bm, major, dn_cfg
+        )
+        # Release the permuted input before allocating the down output.
+        del a
+        y = torch.empty((m_max, d), dtype=torch.bfloat16, device=dev)
+        down[(_NUM_SMS,)](
+            h,
+            w2,
+            blk_e,
+            npp,
+            y,
+            m_max,
+            w2.shape[0] * d,
+            NUM_SMS=_NUM_SMS,
+            K=inter,
+            N=d,
+            BM=bm,
+            BN=eff_dn_bn,
+            BK=dn_bk,
+            num_warps=down_cfg[0],
+            num_stages=down_cfg[1],
+        )
+        del h
+        out = torch.empty((n, d), dtype=tokens.dtype, device=dev)
+        _combine_kernel[(n,)](
+            y, pos, topk_weights.float().contiguous(), out, D=d, TOP_K=top_k
+        )
+        return out
 
 
 def _ranked_permute(tokens, topk_ids, ranks, counts, bm):

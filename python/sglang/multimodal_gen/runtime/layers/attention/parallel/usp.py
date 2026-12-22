@@ -510,6 +510,11 @@ def _usp_exchange_prepacked_qkv(
 _GROUP_AGREEMENT: dict[tuple, bool] = {}
 
 
+def clear_ulysses_group_agreements() -> None:
+    """Drop cached Ulysses group votes when model-parallel groups are torn down."""
+    _GROUP_AGREEMENT.clear()
+
+
 def ulysses_group_agrees(key, local_ok: bool, device: torch.device) -> bool:
     """Whether ``local_ok`` holds on every Ulysses rank; voted once per ``key``.
 
@@ -585,8 +590,13 @@ def _run_head_group_pipelined_attention(
         )
     for exchange in exchanges[groups:]:
         exchange.wait()
-    # [group, rank, row, head, dim] -> [row, rank, group, head, dim]
-    return out.permute(2, 1, 0, 3, 4).reshape(rows, heads, head_size)
+    # [group, rank, row, head, dim] -> [row, rank, group, head, dim]; clone because
+    # the permuted view still aliases the staging buffer the next exchange reuses.
+    return (
+        out.permute(2, 1, 0, 3, 4)
+        .clone(memory_format=torch.contiguous_format)
+        .reshape(rows, heads, head_size)
+    )
 
 
 def ulysses_head_group_pipelined_attention(
@@ -672,6 +682,27 @@ def ulysses_head_group_pipelined_prepacked_attention(
         for g in range(groups)
     ]
     return _run_head_group_pipelined_attention(exchanges, received, attend, group)
+
+
+def ulysses_packed_qkv_buffer(
+    rows: int,
+    heads: int,
+    head_size: int,
+    groups: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """Group-major ``[groups, world, rows, group_heads, 3 * head_size]`` staging buffer."""
+    world_size = get_ulysses_parallel_world_size()
+    assert heads % (world_size * groups) == 0, (
+        f"heads ({heads}) must be divisible by world_size * groups ({world_size * groups})"
+    )
+    return _a2a_staging_buffer(
+        "usp_packed_qkv_src",
+        (groups, world_size, rows, heads // (world_size * groups), 3 * head_size),
+        dtype,
+        device,
+    )
 
 
 def _packed_qkv_row_view_is_free(x: torch.Tensor) -> bool:

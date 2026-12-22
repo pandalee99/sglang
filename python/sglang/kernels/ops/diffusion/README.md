@@ -188,6 +188,9 @@ Several norms look interchangeable and are not. Start here.
 | `aten_head_rmsnorm` | Triton | bit-exact vs ROCm aten `rms_norm` (`vectorized_layer_norm_kernel` fold order) | **ROCm only**; bf16 `[..., heads, 128]` views with packed heads (MiniMax-H3 QK norm), optionally fused with the bf16 NeoX `rotary_embedding` that follows |
 | `fused_qk_head_layernorm` | Triton | bit-exact | per-head LN on q/k, `dim_head % 4 == 0`, `<= 128` |
 | `triton_one_pass_rms_norm` | Triton | close | standalone RMSNorm, one pass |
+| `try_magi2_modality_rmsnorm` | JIT CUDA | bit-exact vs `Magi2ModalityRMSNorm` (ATen FP32 mean reduction order, `--fmad=false`) | magi-2-preview width-3072 BF16 rows, 1 or 3 modalities, FP32/BF16 weights, SM90/SM120 |
+| `try_magi2_mhc_mix_input_rmsnorm` | JIT CUDA | fused 4-stream `mhc.mix_input` + `Magi2ModalityRMSNorm` (gated by `request_allows("lossless")`) | magi-2-preview 4-stream BF16 rows, width 3072, SM90/SM120 |
+| `try_magi2_mhc_norm_project` | Triton | IEEE-754 FP32 `tl.dot` fusion of `mhc_norm` + `phi_fused` (gated by `request_allows("lossless")`) | magi-2-preview BF16 `[T, K]` stream rows, avoids `[T, 12288]` FP32 intermediate |
 
 ### Residual gating
 
@@ -215,6 +218,7 @@ tensor copy at each residual site.
 | Entry point | Backend | Contract | Applies to |
 |---|---|---|---|
 | `fused_situ_softcap_mul_bitexact` | Triton | bit-exact vs MOSSImage's nine-op BF16 SiTU chain | CUDA BF16 `[B, S, D]`, dense rows or strided halves of a packed FFN projection; first-use verification in the model wrapper |
+| `try_magi2_swiglu7` | JIT CUDA | bit-exact vs `swiglu7_interleaved` (`--fmad=false`) | magi-2-preview BF16 contiguous 2D inputs, even width, SM90/SM120 |
 
 ### RoPE / QK-norm
 
@@ -239,6 +243,7 @@ tensor copy at each residual site.
 | `fused_ltx25_decoder_rope` | JIT CUDA | bit-exact paired 3D RoPE from cached compact axis tables |
 | `apply_rotary_embedding` | Triton (+fallbacks) | close; the generic entry point |
 | `hunyuan_qkv_rope_pack` | Triton | bit-exact; packs QKV and applies RoPE in one pass |
+| `try_magi2_preview_qk_norm_rope` / `try_magi2_preview_qkv_norm_rope_pack` | JIT CUDA | bit-exact vs magi-2-preview FP32 QK-norm + partial RoPE -> BF16 (`--fmad=false`), optionally fused with group-major Ulysses QKV packing; SM90/SM120 |
 
 ### MiniMax-H3 / VDN-H3 linear branch
 

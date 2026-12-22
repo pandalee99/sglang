@@ -977,6 +977,11 @@ def destroy_model_parallel() -> None:
     )
     if prepared_sage is not None:
         prepared_sage.shutdown_prepared_sage_ulysses()
+    usp_mod = sys.modules.get(
+        "sglang.multimodal_gen.runtime.layers.attention.parallel.usp"
+    )
+    if usp_mod is not None:
+        usp_mod.clear_ulysses_group_agreements()
 
     if _WORLD is not None and _TP is _WORLD:
         # The standalone topology owns no model-parallel process groups.

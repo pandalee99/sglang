@@ -140,7 +140,7 @@ class TestMagi2FusedRouter(unittest.TestCase):
         self.assertIsNone(router.cpu().route_ranked(tokens.cpu().bfloat16()))
 
 
-@unittest.skipUnless(_ranked_supported(), "requires sm90 with Gluon or sm100")
+@unittest.skipUnless(_ranked_supported(), "requires sm90 with Gluon, sm100, or sm120")
 class TestMagi2MoeRanked(unittest.TestCase):
     def _run(self, x, ids, w, w13, w2, shuffle=True):
         from sglang.kernels.ops.diffusion import magi2_moe_bf16_ranked
@@ -189,6 +189,53 @@ class TestMagi2MoeRanked(unittest.TestCase):
     def test_head_dim_128(self):
         self.assertLess(self._run(*_problem(900, n_exp=64, d=128, inter=256)), 4e-3)
 
+    def test_head_dim_64(self):
+        self.assertLess(self._run(*_problem(600, n_exp=32, d=64, inter=256)), 4e-3)
+
+    def test_unsupported_shapes(self):
+        self.assertFalse(_ranked_supported(head_dim=192, inter=256))
+        self.assertFalse(_ranked_supported(head_dim=256, inter=0))
+
+    def test_zero_tokens_returns_empty_output(self):
+        from sglang.kernels.ops.diffusion import magi2_moe_bf16_ranked
+
+        x, ids, w, w13, w2 = _problem(1)
+        ranks, counts = _ranks(ids, w13.shape[0])
+        out = magi2_moe_bf16_ranked(
+            x[:0],
+            ids[:0],
+            ranks[:0],
+            counts,
+            w[:0],
+            w13,
+            w2,
+            SWIGLU7_ALPHA,
+            SWIGLU7_LIMIT,
+        )
+        self.assertEqual(out.shape, (0, HEAD_DIM))
+        self.assertEqual(out.dtype, torch.bfloat16)
+        self.assertEqual(out.device.type, "cuda")
+
+    def test_explicit_dn_bn_matches_reference(self):
+        from sglang.kernels.ops.diffusion import magi2_moe_bf16_ranked
+
+        x, ids, w, w13, w2 = _problem(300)
+        ranks, counts = _ranks(ids, w13.shape[0], shuffle=True)
+        got = magi2_moe_bf16_ranked(
+            x,
+            ids.int(),
+            ranks,
+            counts,
+            w,
+            w13,
+            w2,
+            SWIGLU7_ALPHA,
+            SWIGLU7_LIMIT,
+            dn_bn=64,
+        )
+        ref = moe_reference(x, ids, w, w13, w2)
+        self.assertLess(((got.float() - ref).norm() / ref.norm()).item(), 4e-3)
+
 
 def _moe():
     moe = Magi2MultiHeadMoE(
@@ -213,7 +260,7 @@ def _request(quality):
     return SimpleNamespace(sampling_params=SimpleNamespace(quality=quality))
 
 
-@unittest.skipUnless(_ranked_supported(), "requires sm90 with Gluon or sm100")
+@unittest.skipUnless(_ranked_supported(), "requires sm90 with Gluon, sm100, or sm120")
 class TestMagi2MoeQualityGate(unittest.TestCase):
     """The grouped GEMMs do not sum in the order of ``fused_experts``, so only a
     request that allows lossless may take them; anything else, including a call

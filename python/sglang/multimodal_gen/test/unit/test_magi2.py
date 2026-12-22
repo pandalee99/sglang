@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 import contextlib
+import gc
 import json
 import os
 import tempfile
 import unittest
+import weakref
 from itertools import product
 from types import SimpleNamespace
 from unittest import mock
@@ -54,6 +56,7 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     Magi2PreAdapter,
     Magi2SegmentLayout,
     apply_partial_rope,
+    local_modality_ids,
     local_row_range,
     modality_runs,
     pad_local_rows,
@@ -493,6 +496,43 @@ class TestModalityRuns(unittest.TestCase):
                 (8, 2, MAGI2_MODALITY_TEXT),
             ],
         )
+
+
+class TestLocalModalityIds(unittest.TestCase):
+    @torch.no_grad()
+    def test_memoizes_and_invalidates_on_inplace_mutation(self):
+        ids = torch.tensor([0, 0, 0, 1, 1, 2], dtype=torch.long)
+        plan = SpShard(orig_len=6, local_len=4, num_pad=2, sp_size=2, sp_rank=1)
+        first = local_modality_ids(ids, plan, (4, 6))
+        second = local_modality_ids(ids, plan, (4, 6))
+        self.assertIs(first, second)
+        self.assertEqual(first.tolist(), [1, 2, 2, 2])
+        self.assertEqual(modality_runs(first), [(0, 1, 1), (1, 3, 2)])
+
+        ids[4] = 0
+        third = local_modality_ids(ids, plan, (4, 6))
+        self.assertIsNot(third, first)
+        self.assertEqual(third.tolist(), [0, 2, 2, 2])
+
+        full = SpShard(orig_len=6, local_len=6, num_pad=0, sp_size=1, sp_rank=0)
+        self.assertIs(local_modality_ids(ids, full, (0, 6)), ids)
+
+    @torch.no_grad()
+    def test_cache_does_not_pin_key_tensor_for_gc(self):
+        # A sliced view retains ._base -> key, which would keep WeakTensorKeyDictionary
+        # entries alive forever unless the cached value is detached/cloned.
+        for plan, row_range in (
+            (SpShard(orig_len=6, local_len=3, num_pad=0, sp_size=2, sp_rank=0), (0, 3)),
+            (SpShard(orig_len=6, local_len=4, num_pad=2, sp_size=2, sp_rank=1), (4, 6)),
+        ):
+            with self.subTest(local_pad=plan.local_pad):
+                ids = torch.tensor([0, 0, 0, 1, 1, 2], dtype=torch.long)
+                ref = weakref.ref(ids)
+                local = local_modality_ids(ids, plan, row_range)
+                self.assertTrue(local.is_contiguous())
+                del local, ids
+                gc.collect()
+                self.assertIsNone(ref())
 
 
 class TestShardedCuSeqlens(unittest.TestCase):

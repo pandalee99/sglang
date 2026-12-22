@@ -34,6 +34,9 @@ from sglang.kernels.registry import register_op
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
 _CPU = frozenset({CapabilityRequirement.CPU})
+_SM90_OR_SM120 = spec.CUDA_SM90_ONLY | frozenset(
+    {CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}
+)
 
 # ---------------------------------------------------------------------------
 # Public export table: symbol -> owning submodule.  Sorted by domain, module,
@@ -169,6 +172,12 @@ _EXPORTS: dict[str, str] = {
     "rmsnorm_scale_shift_per_token": "norm.rmsnorm_scale_shift_triton",
     "h3_vae_rmsnorm": "norm.h3_vae_fused_norm",
     "h3_vae_scale_add_rmsnorm": "norm.h3_vae_fused_norm",
+    "can_use_magi2_cuda": "common.magi2_cuda",
+    "can_use_magi2_triton": "common.magi2_cuda",
+    "try_magi2_mhc_mix_input_rmsnorm": "norm.magi2_modality_rmsnorm_jit",
+    "try_magi2_mhc_norm_project": "norm.magi2_mhc_norm_project_triton",
+    "try_magi2_modality_rmsnorm": "norm.magi2_modality_rmsnorm_jit",
+    "try_magi2_residual_rmsnorm": "norm.magi2_residual_rmsnorm_jit",
     # adaLN modulation, gating and timestep conditioning
     "indexed_gate_bf16": "modulate.indexed_modulation_triton",
     "indexed_gate_bf16_": "modulate.indexed_modulation_triton",
@@ -229,9 +238,13 @@ _EXPORTS: dict[str, str] = {
     "can_use_qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
     "qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
     "qknorm_complex_rope_pack_": "rope.qknorm_complex_rope_jit",
+    "try_magi2_preview_qk_norm_rope": "rope.magi2_preview_qknorm_rope_jit",
+    "try_magi2_preview_qkv_norm_rope_pack": "rope.magi2_preview_qknorm_rope_jit",
+    "try_magi2_qk_norm_rope": "rope.magi2_qk_norm_rope_jit",
     # Tensor layout transformations fused with downstream quantization
     "try_flux2_token_cat_fp8": "sglang.kernels.kda_kernels.flux2_token_cat_fp8_triton",
     # Activation-function fusions
+    "try_magi2_swiglu7": "activation.magi2_swiglu7_jit",
     "fused_bias_glu": "activation.sana_conv_post_triton",
     "fused_bias_silu": "activation.sana_conv_post_triton",
     "sana_wm_spatial_glu": "sglang.kernels.kda_kernels.sana_wm_spatial_glu",
@@ -624,7 +637,29 @@ for _symbol in (
     "magi2_route_tokens",
 ):
     _register(_symbol, KernelBackend.TRITON)
-_register("magi2_moe_bf16_ranked", KernelBackend.TRITON, spec.CUDA_SM9X_SM10X)
+_register(
+    "magi2_moe_bf16_ranked",
+    KernelBackend.TRITON,
+    spec.CUDA_SM9X_SM10X | spec.CUDA_SM12X,
+)
+_register(
+    "try_magi2_mhc_norm_project",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    op="magi2_mhc_norm_project",
+)
+for _symbol in (
+    "try_magi2_swiglu7",
+    "try_magi2_residual_rmsnorm",
+    "try_magi2_qk_norm_rope",
+    "try_magi2_modality_rmsnorm",
+    "try_magi2_mhc_mix_input_rmsnorm",
+    "try_magi2_preview_qk_norm_rope",
+    "try_magi2_preview_qkv_norm_rope_pack",
+):
+    _register(
+        _symbol, KernelBackend.JIT, _SM90_OR_SM120, op=_symbol.removeprefix("try_")
+    )
 _register("usp_merge_heads", KernelBackend.JIT)
 _register(
     "minimax_h3_vae_temporal_blend_write", KernelBackend.JIT, spec.CUDA_SM100_PLUS

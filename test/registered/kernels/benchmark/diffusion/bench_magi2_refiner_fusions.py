@@ -2,12 +2,10 @@
 import torch
 
 from sglang.kernels.jit.benchmark import marker
-from sglang.kernels.ops.diffusion.activation.magi2_swiglu7_jit import try_magi2_swiglu7
-from sglang.kernels.ops.diffusion.norm.magi2_residual_rmsnorm_jit import (
-    try_magi2_residual_rmsnorm,
-)
-from sglang.kernels.ops.diffusion.rope.magi2_qk_norm_rope_jit import (
+from sglang.kernels.ops.diffusion import (
     try_magi2_qk_norm_rope,
+    try_magi2_residual_rmsnorm,
+    try_magi2_swiglu7,
 )
 from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     Magi2ModalityRMSNorm,
@@ -16,6 +14,9 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
+register_cuda_ci(
+    est_time=45, stage="base-b-kernel-benchmark", runner_config="1-gpu-small"
+)
 register_cuda_ci(
     est_time=45, stage="base-b-kernel-benchmark", runner_config="1-gpu-large"
 )
@@ -67,9 +68,9 @@ def benchmark(operator: str, rows: int, impl: str):
     if (
         torch.version.cuda is None
         or not torch.cuda.is_available()
-        or torch.cuda.get_device_capability() != (9, 0)
+        or torch.cuda.get_device_capability() not in ((9, 0), (12, 0))
     ):
-        return marker.skip("MAGI-2 BF16 refiner fusions require Hopper")
+        return marker.skip("MAGI-2 BF16 refiner fusions require SM90 or SM120")
 
     fused = impl == "jit"
     if operator == "swiglu7":

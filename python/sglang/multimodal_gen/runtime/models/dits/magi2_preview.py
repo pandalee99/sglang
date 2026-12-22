@@ -12,6 +12,15 @@ import triton
 import triton.language as tl
 from torch import nn
 
+from sglang.kernels.ops.diffusion import (
+    can_use_magi2_cuda,
+    can_use_magi2_triton,
+    try_magi2_mhc_mix_input_rmsnorm,
+    try_magi2_mhc_norm_project,
+    try_magi2_preview_qk_norm_rope,
+    try_magi2_preview_qkv_norm_rope_pack,
+    try_magi2_swiglu7,
+)
 from sglang.multimodal_gen.configs.models.dits.magi2 import (
     Magi2PreviewArchConfig,
     Magi2PreviewConfig,
@@ -19,6 +28,7 @@ from sglang.multimodal_gen.configs.models.dits.magi2 import (
 from sglang.multimodal_gen.configs.models.fsdp import is_block
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_group,
+    get_ulysses_ctx,
     get_ulysses_parallel_rank,
     get_ulysses_parallel_world_size,
 )
@@ -29,7 +39,16 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn import (
     FlashAttentionImpl,
 )
 from sglang.multimodal_gen.runtime.layers.attention.selector import get_attn_backend
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+    _usp_input_all_to_all_packed_qkv,
+    _usp_output_all_to_all,
+    ulysses_group_agrees,
+    ulysses_head_group_pipelined_attention,
+    ulysses_head_group_pipelined_prepacked_attention,
+    ulysses_packed_qkv_buffer,
+)
 from sglang.multimodal_gen.runtime.layers.utils import direct_register_custom_op
+from sglang.multimodal_gen.runtime.managers.forward_context import request_allows
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
@@ -42,7 +61,9 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     Magi2SegmentLayout,
     apply_partial_rope,
     gather_packed_rows,
+    local_modality_ids,
     local_row_range,
+    modality_runs,
     pad_local_rows,
     sharded_cu_seqlens,
     swiglu7_interleaved,
@@ -141,10 +162,8 @@ class Magi2PreviewDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
 
         streams = rows.view(-1, self.num_stream, self.hidden_size)
         streams = streams.to(self.blocks[0].attention.linear_qkv.weight.dtype)
-        lo, hi = row_range or (0, layout.total_tokens)
-        streams, rope, modality_ids = pad_local_rows(
-            plan, streams, rope, layout.modality_ids[lo:hi]
-        )
+        streams, rope = pad_local_rows(plan, streams, rope)
+        modality_ids = local_modality_ids(layout.modality_ids, plan, row_range)
         # Not layout.cu_seqlens: pad rows from an uneven split get their own varlen
         # segment so real tokens cannot attend to them.
         cu_seqlens, max_seqlen = sharded_cu_seqlens(plan=plan, device=streams.device)
@@ -203,6 +222,52 @@ class Magi2PreviewBlock(nn.Module):
             else Magi2MoEMLP(config, ep_group=ep_group)
         )
 
+    def _project_mhc(
+        self,
+        streams_flat: torch.Tensor,
+        mhc: Magi2MHC,
+        modality_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        if request_allows("lossless") and can_use_magi2_triton(streams_flat):
+            runs = (
+                modality_runs(modality_ids) if self.mhc_norm.num_modality > 1 else None
+            )
+            fused = try_magi2_mhc_norm_project(
+                streams_flat,
+                self.mhc_norm.weight,
+                mhc.phi_fused,
+                self.mhc_norm.eps,
+                runs=runs,
+            )
+            if fused is not None:
+                n = mhc.num_stream
+                h_pre, h_post, h_res = torch.split(fused, [n, n, n * n], dim=-1)
+                return h_pre, h_post, h_res.view(-1, n, n)
+        # fp32 out: project() upcasts anyway, so bf16 here would round twice.
+        normed = self.mhc_norm(streams_flat, modality_ids, out_dtype=torch.float32)
+        return mhc.project(normed)
+
+    def _mix_and_norm(
+        self,
+        streams: torch.Tensor,
+        mhc: Magi2MHC,
+        h_pre: torch.Tensor,
+        pre_norm: Magi2ModalityRMSNorm,
+        modality_ids: torch.Tensor,
+    ) -> torch.Tensor | None:
+        if not request_allows("lossless"):
+            return None
+        return try_magi2_mhc_mix_input_rmsnorm(
+            streams,
+            h_pre,
+            mhc.alpha_pre,
+            mhc.bias_pre,
+            pre_norm.weight,
+            modality_ids if pre_norm.num_modality > 1 else None,
+            mhc.matmul_scale,
+            pre_norm.eps,
+        )
+
     def forward(
         self,
         streams: torch.Tensor,
@@ -212,27 +277,45 @@ class Magi2PreviewBlock(nn.Module):
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
     ) -> torch.Tensor:
-        flat = streams.reshape(streams.shape[0], -1)
-        # fp32 out: project() upcasts anyway, so bf16 here would round twice.
-        normed = self.mhc_norm(flat, modality_ids, out_dtype=torch.float32)
-
-        h_pre, h_post, h_res = self.mhc_attn.project(normed)
+        h_pre, h_post, h_res = self._project_mhc(
+            streams.reshape(streams.shape[0], -1), self.mhc_attn, modality_ids
+        )
+        attn_normed = self._mix_and_norm(
+            streams, self.mhc_attn, h_pre, self.attention.pre_norm, modality_ids
+        )
+        attn_in = (
+            None if attn_normed is not None else self.mhc_attn.mix_input(streams, h_pre)
+        )
         attn_out = self.attention(
-            self.mhc_attn.mix_input(streams, h_pre),
+            attn_in,
             rope=rope,
             modality_ids=modality_ids,
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
+            normalized=attn_normed,
         )
         streams = self.mhc_attn.mix_output(streams, attn_out, h_post, h_res)
 
-        flat = streams.reshape(streams.shape[0], -1)
-        normed = self.mhc_norm(flat, modality_ids, out_dtype=torch.float32)
-        h_pre, h_post, h_res = self.mhc_mlp.project(normed)
+        h_pre, h_post, h_res = self._project_mhc(
+            streams.reshape(streams.shape[0], -1), self.mhc_mlp, modality_ids
+        )
+        mlp_normed = self._mix_and_norm(
+            streams, self.mhc_mlp, h_pre, self.mlp.pre_norm, modality_ids
+        )
+        mlp_in = (
+            None if mlp_normed is not None else self.mhc_mlp.mix_input(streams, h_pre)
+        )
         mlp_out = self.mlp(
-            self.mhc_mlp.mix_input(streams, h_pre), modality_ids=modality_ids
+            mlp_in,
+            modality_ids=modality_ids,
+            normalized=mlp_normed,
         )
         return self.mhc_mlp.mix_output(streams, mlp_out, h_post, h_res)
+
+
+def _swiglu7(x: torch.Tensor) -> torch.Tensor:
+    fused = try_magi2_swiglu7(x)
+    return swiglu7_interleaved(x) if fused is None else fused
 
 
 class Magi2DenseMLP(nn.Module):
@@ -250,9 +333,17 @@ class Magi2DenseMLP(nn.Module):
         )
         self.down_proj = Magi2ModalityLinear(inter, hidden, num_modality=modality)
 
-    def forward(self, x: torch.Tensor, *, modality_ids: torch.Tensor) -> torch.Tensor:
-        h = self.pre_norm(x, modality_ids)
-        h = swiglu7_interleaved(self.up_gate_proj(h, modality_ids))
+    def forward(
+        self,
+        x: torch.Tensor | None,
+        *,
+        modality_ids: torch.Tensor,
+        normalized: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        h = self.pre_norm(x, modality_ids) if normalized is None else normalized
+        up_gate = self.up_gate_proj(h, modality_ids)
+        h = _swiglu7(up_gate)
+        del up_gate
         return self.down_proj(h, modality_ids)
 
 
@@ -292,18 +383,20 @@ class Magi2MoEMLP(nn.Module):
             modality_shared, hidden, num_modality=modality
         )
 
-    def forward(self, x: torch.Tensor, *, modality_ids: torch.Tensor) -> torch.Tensor:
-        h = self.pre_norm(x, modality_ids)
+    def forward(
+        self,
+        x: torch.Tensor | None,
+        *,
+        modality_ids: torch.Tensor,
+        normalized: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        h = self.pre_norm(x, modality_ids) if normalized is None else normalized
 
         routed = self.merge_linear(self.moe_mlp(self.split_linear(h)))
 
-        agnostic = self.shared_expert_fc2(
-            swiglu7_interleaved(self.shared_expert_fc1(h))
-        )
+        agnostic = self.shared_expert_fc2(_swiglu7(self.shared_expert_fc1(h)))
         per_modality = self.modality_specific_shared_expert_fc2(
-            swiglu7_interleaved(
-                self.modality_specific_shared_expert_fc1(h, modality_ids)
-            ),
+            _swiglu7(self.modality_specific_shared_expert_fc1(h, modality_ids)),
             modality_ids,
         )
         return routed + agnostic + per_modality
@@ -336,35 +429,153 @@ class Magi2PreviewAttention(nn.Module):
             sink_token_num=config.sink_token_num,
         )
 
+    def _try_packed_ulysses_attention(
+        self,
+        qkv: torch.Tensor,
+        rope: torch.Tensor,
+        qk_modalities: torch.Tensor | None,
+        *,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+    ) -> torch.Tensor | None:
+        """Fused QK-norm, RoPE, and group-major pack for head-group Ulysses (groups > 1)."""
+        world_size, _ = get_ulysses_ctx()
+        expected_weight_shape = (128,) if qk_modalities is None else (3 * 128,)
+        if (
+            world_size <= 1
+            or self.head_dim != 128
+            or type(qkv) is not torch.Tensor
+            or qkv.ndim != 2
+            or qkv.shape[0] < 16
+            or qkv.shape[1] != 3 * self.num_heads * 128
+            or not qkv.is_cuda
+            or qkv.dtype != torch.bfloat16
+            or type(rope) is not torch.Tensor
+            or rope.shape != (qkv.shape[0], 96)
+            or rope.device != qkv.device
+            or rope.dtype != torch.float32
+            or self.q_norm.weight.device != qkv.device
+            or self.k_norm.weight.device != qkv.device
+            or self.q_norm.weight.shape != expected_weight_shape
+            or self.k_norm.weight.shape != expected_weight_shape
+            or self.q_norm.weight.dtype != self.k_norm.weight.dtype
+            or self.q_norm.weight.dtype not in (torch.bfloat16, torch.float32)
+            or (
+                qk_modalities is not None
+                and (
+                    type(qk_modalities) is not torch.Tensor
+                    or qk_modalities.shape != (qkv.shape[0],)
+                )
+            )
+            or torch.compiler.is_compiling()
+            or torch.is_grad_enabled()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+
+        groups = self.attn._pipeline_groups()
+        if groups <= 1 or self.num_heads % (world_size * groups) != 0:
+            return None
+
+        if not ulysses_group_agrees(
+            "magi2_preview_packed_qkv", can_use_magi2_cuda(qkv), qkv.device
+        ):
+            return None
+
+        # Normalize local layout/alignment so the kernel cannot decline on one rank
+        # after the group agreed to enter forward_packed.
+        if not qkv.is_contiguous() or qkv.data_ptr() % 8 != 0:
+            qkv = qkv.clone(memory_format=torch.contiguous_format)
+        rope = rope.contiguous()
+        q_weight = self.q_norm.weight.contiguous()
+        k_weight = self.k_norm.weight.contiguous()
+        if qk_modalities is not None:
+            qk_modalities = qk_modalities.to(
+                device=qkv.device, dtype=torch.int64, copy=False
+            ).contiguous()
+
+        staging = ulysses_packed_qkv_buffer(
+            qkv.shape[0],
+            self.num_heads,
+            self.head_dim,
+            groups,
+            qkv.dtype,
+            qkv.device,
+        )
+        packed = try_magi2_preview_qkv_norm_rope_pack(
+            qkv,
+            rope,
+            q_weight,
+            k_weight,
+            qk_modalities,
+            self.q_norm.eps,
+            self.k_norm.eps,
+            num_heads=self.num_heads,
+            world_size=world_size,
+            groups=groups,
+            out=staging,
+        )
+        if packed is None:
+            raise RuntimeError(
+                "try_magi2_preview_qkv_norm_rope_pack declined after Ulysses group agreement"
+            )
+        return self.attn.forward_packed(
+            packed, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
+        )
+
     def forward(
         self,
-        x: torch.Tensor,
+        x: torch.Tensor | None,
         *,
         rope: torch.Tensor,
         modality_ids: torch.Tensor,
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
+        normalized: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        normed = self.pre_norm(x, modality_ids)
+        normed = self.pre_norm(x, modality_ids) if normalized is None else normalized
         qkv = self.linear_qkv(normed, modality_ids)
         gate = self.linear_g(normed, modality_ids)
 
         tokens = qkv.shape[0]
-        qkv = qkv.view(tokens, 3, self.num_heads, self.head_dim)
-        q, k, v = qkv[:, 0], qkv[:, 1], qkv[:, 2]
+        qk_modalities = modality_ids if self.q_norm.num_modality > 1 else None
+        out = self._try_packed_ulysses_attention(
+            qkv,
+            rope,
+            qk_modalities,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+        )
+        if out is None:
+            fused_qk = try_magi2_preview_qk_norm_rope(
+                qkv,
+                rope,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                qk_modalities,
+                self.q_norm.eps,
+                self.k_norm.eps,
+                num_heads=self.num_heads,
+            )
+            qkv_4d = qkv.view(tokens, 3, self.num_heads, self.head_dim)
+            if fused_qk is not None:
+                q, k = fused_qk
+                v = qkv_4d[:, 2]
+            else:
+                q, k, v = qkv_4d[:, 0], qkv_4d[:, 1], qkv_4d[:, 2]
+                # fp32 through the rope; the reference converts only at the attention boundary.
+                q = self.q_norm(q, modality_ids, out_dtype=torch.float32)
+                k = self.k_norm(k, modality_ids, out_dtype=torch.float32)
 
-        # fp32 through the rope; the reference converts only at the attention boundary.
-        q = self.q_norm(q, modality_ids, out_dtype=torch.float32)
-        k = self.k_norm(k, modality_ids, out_dtype=torch.float32)
+                sin, cos = rope.tensor_split(2, -1)
+                q = apply_partial_rope(q, cos, sin)
+                k = apply_partial_rope(k, cos, sin)
 
-        sin, cos = rope.tensor_split(2, -1)
-        q = apply_partial_rope(q, cos, sin)
-        k = apply_partial_rope(k, cos, sin)
+                # FlashAttention requires q, k and v to share a dtype.
+                q = q.to(v.dtype)
+                k = k.to(v.dtype)
+            out = self.attn(q, k, v, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen)
 
-        # FlashAttention requires q, k and v to share a dtype.
-        q = q.to(v.dtype)
-        k = k.to(v.dtype)
-        out = self.attn(q, k, v, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen)
         out = out * torch.sigmoid(gate).unsqueeze(-1)
         out = out.reshape(tokens, self.num_heads * self.head_dim)
         return self.linear_proj(out, modality_ids)
@@ -689,6 +900,43 @@ class Magi2SinkAttention(nn.Module):
         self._group_impls = ((dtype, groups), impls)
         return impls
 
+    def _varlen_attend(
+        self,
+        dtype: torch.dtype,
+        groups: int,
+        *,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+    ):
+        # One call per group, in ascending order.
+        if groups > 1:
+            pending = iter(self._ensure_group_impls(dtype, groups))
+            return lambda q, k, v: next(pending).forward_varlen(
+                q, k, v, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
+            )
+        self._ensure_impl(dtype)
+        impl = self._impl
+        return lambda q, k, v: impl.forward_varlen(
+            q, k, v, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
+        )
+
+    def forward_packed(
+        self,
+        packed: torch.Tensor,
+        *,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+    ) -> torch.Tensor:
+        """Ulysses attention over a pre-packed group-major QKV buffer
+        ``[groups, world, rows, group_heads, 3 * head_dim]``."""
+        attend = self._varlen_attend(
+            packed.dtype,
+            packed.shape[0],
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+        )
+        return ulysses_head_group_pipelined_prepacked_attention(packed, attend)
+
     def forward(
         self,
         q: torch.Tensor,
@@ -698,41 +946,21 @@ class Magi2SinkAttention(nn.Module):
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
     ) -> torch.Tensor:
-        from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
-            _usp_input_all_to_all_packed_qkv,
-            _usp_output_all_to_all,
-            ulysses_head_group_pipelined_attention,
-        )
-
         groups = self._pipeline_groups()
         if groups > 1:
-            pending = iter(self._ensure_group_impls(q.dtype, groups))
-
-            def attend(group_q, group_k, group_v):
-                # One call per group, in ascending order.
-                return next(pending).forward_varlen(
-                    group_q,
-                    group_k,
-                    group_v,
-                    cu_seqlens=cu_seqlens,
-                    max_seqlen=max_seqlen,
-                )
-
+            attend = self._varlen_attend(
+                q.dtype, groups, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
+            )
             return ulysses_head_group_pipelined_attention(q, k, v, attend, groups)
 
         ulysses = get_ulysses_parallel_world_size() > 1
         if ulysses:
             q, k, v = _usp_input_all_to_all_packed_qkv(q, k, v)
 
-        self._ensure_impl(q.dtype)
-        out = self._impl.forward_varlen(
-            q,
-            k,
-            v,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=max_seqlen,
+        attend = self._varlen_attend(
+            q.dtype, 1, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
         )
-
+        out = attend(q, k, v)
         if ulysses:
             out = _usp_output_all_to_all(out[None], head_dim=2)[0]
         return out

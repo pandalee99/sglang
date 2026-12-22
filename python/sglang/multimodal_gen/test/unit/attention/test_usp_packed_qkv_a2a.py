@@ -327,5 +327,51 @@ class TestPackedQKVRowViewPredicate(CustomTestCase):
         self.assertFalse(usp_mod._packed_qkv_row_view_is_free(t))
 
 
+@unittest.skipIf(
+    not (torch.cuda.is_available() or torch.xpu.is_available()),
+    "requires CUDA or XPU",
+)
+class TestPipelinedPackedQKVAttention(CustomTestCase):
+    def tearDown(self):
+        usp_mod._A2A_STAGING_BUFFERS.clear()
+        usp_mod.clear_ulysses_group_agreements()
+        super().tearDown()
+
+    def test_packed_pipelined_output_does_not_alias_staging_buffer(self):
+        """Even at groups=1, rows=1 where permute is a zero-copy view, the returned
+        tensor must survive a subsequent exchange reusing ``usp_output``."""
+        world, groups, rows, group_heads, d = 2, 1, 1, 2, 16
+        device = torch.device(get_device())
+
+        class _Done:
+            def wait(self):
+                return None
+
+        def fake_a2a(output, input, group=None, async_op=False):
+            output.copy_(input.reshape(output.shape))
+            return _Done() if async_op else None
+
+        packed = torch.randn(
+            groups, world, rows, group_heads, 3 * d, dtype=torch.bfloat16, device=device
+        )
+        with (
+            torch.no_grad(),
+            patch(f"{_USP}.dist.all_to_all_single", fake_a2a),
+            patch(f"{_USP}.get_ulysses_parallel_world_size", return_value=world),
+            patch(
+                f"{_USP}.get_sp_group",
+                return_value=SimpleNamespace(ulysses_group=None),
+            ),
+        ):
+            first = usp_mod.ulysses_head_group_pipelined_prepacked_attention(
+                packed, lambda q, k, v: q + k + v
+            )
+            snapshot = first.clone()
+            usp_mod.ulysses_head_group_pipelined_prepacked_attention(
+                torch.zeros_like(packed), lambda q, k, v: q + k + v
+            )
+        self.assertTrue(torch.equal(first, snapshot))
+
+
 if __name__ == "__main__":
     unittest.main()
